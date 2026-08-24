@@ -1,0 +1,11 @@
+[package]
+name = "deltav-derive"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = { version = "1.0.47", features = ["proc-macro"] }
+syn = { version = "3.0.3", features = ["proc-macro"] }
