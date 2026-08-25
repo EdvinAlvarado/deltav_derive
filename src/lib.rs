@@ -116,6 +116,50 @@ fn impl_delta_struct(ast: &syn::DeriveInput) -> TokenStream {
             build_fields.push(quote! {
                 #field_name
             });
+        } else if let Some(inner_ty) = extract_option_inner_type(field_ty) {
+            // Check if the field is an Option<T>
+            let Some(rule_ident) = type_last_ident(inner_ty) else {
+                return syn::Error::new_spanned(
+                    inner_ty,
+                    "cannot infer Rule variant for Option field item type",
+                )
+                .to_compile_error()
+                .into();
+            };
+
+            declarations.push(quote! {
+                let mut #field_name = None;
+            });
+
+            if is_string_type(inner_ty) {
+                match_arms.push(quote! {
+                    Rule::#field_name => {
+                        #field_name = Some(in_pa.first_inner_to_str()?.into());
+                    }
+                });
+            } else if is_i32_type(inner_ty) {
+                match_arms.push(quote! {
+                    Rule::#field_name => {
+                        #field_name = Some(in_pa.first_inner_to_num()?.into());
+                    }
+                });
+            } else if is_bool_type(inner_ty) {
+                match_arms.push(quote! {
+                    Rule::#field_name => {
+                        #field_name = Some(in_pa.first_inner_to_bool()?);
+                    }
+                });
+            } else {
+                match_arms.push(quote! {
+                    Rule::#field_name => {
+                        #field_name = Some(<#inner_ty>::new(in_pa)?);
+                    }
+                });
+            }
+
+            build_fields.push(quote! {
+                #field_name
+            });
         } else if is_string_type(field_ty) {
             // Check if the field is a String
             declarations.push(quote! {
@@ -136,6 +180,7 @@ fn impl_delta_struct(ast: &syn::DeriveInput) -> TokenStream {
                 })?
             });
         } else {
+            // Captures other types that implement fn new(pair: Pair<'_, Rule>)
             declarations.push(quote! {
                 let mut #field_name: Option<#field_ty> = None;
             });
@@ -220,12 +265,56 @@ fn is_string_type(ty: &syn::Type) -> bool {
     }
 }
 
+fn is_i32_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "i32"),
+        _ => false,
+    }
+}
+
+fn is_bool_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "bool"),
+        _ => false,
+    }
+}
+
 fn extract_vec_inner_type(ty: &syn::Type) -> Option<&syn::Type> {
     let syn::Type::Path(type_path) = ty else {
         return None;
     };
     let seg = type_path.path.segments.last()?;
     if seg.ident != "Vec" {
+        return None;
+    }
+
+    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+
+    args.args.iter().find_map(|arg| {
+        if let syn::GenericArgument::Type(inner_ty) = arg {
+            Some(inner_ty)
+        } else {
+            None
+        }
+    })
+}
+
+fn extract_option_inner_type(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    let seg = type_path.path.segments.last()?;
+    if seg.ident != "Option" {
         return None;
     }
 
