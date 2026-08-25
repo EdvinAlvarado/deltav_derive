@@ -14,6 +14,12 @@ pub fn delta_struct_derive(input: TokenStream) -> TokenStream {
     impl_delta_struct(&ast)
 }
 
+#[proc_macro_derive(DeltaFile, attributes(derive_pest))]
+pub fn delta_file_derive(input: TokenStream) -> TokenStream {
+    let ast = syn::parse(input).unwrap();
+    impl_delta_file(&ast)
+}
+
 fn impl_delta_field(ast: &syn::DeriveInput) -> TokenStream {
     let name = &ast.ident;
     let rule_variant = match parse_rule_variant(ast) {
@@ -215,6 +221,135 @@ fn impl_delta_struct(ast: &syn::DeriveInput) -> TokenStream {
 
                 for in_pa in pair.into_inner() {
                     match in_pa.as_rule() {
+                        #(#match_arms)*
+                        s => Err(DeltaParserError::ParseError(format!(
+                            "Unexpected rule in {}: {s:?}",
+                            stringify!(#name)
+                        )))?,
+                    }
+                }
+
+                Ok(Self { #(#build_fields),* })
+            }
+        }
+    };
+
+    generated.into()
+}
+
+fn impl_delta_file(ast: &syn::DeriveInput) -> TokenStream {
+    let name = &ast.ident;
+    let rule_variant = match parse_rule_variant(ast) {
+        Ok(rule_variant) => rule_variant,
+        Err(err) => return err.to_compile_error().into(),
+    };
+
+    let fields = match &ast.data {
+        syn::Data::Struct(data) => match &data.fields {
+            syn::Fields::Named(fields) => &fields.named,
+            _ => {
+                return syn::Error::new_spanned(
+                    name,
+                    "DeltaStruct requires a struct with named fields",
+                )
+                .to_compile_error()
+                .into();
+            }
+        },
+        _ => {
+            return syn::Error::new_spanned(name, "DeltaStruct can only be derived for structs")
+                .to_compile_error()
+                .into();
+        }
+    };
+
+    let mut declarations = Vec::new();
+    let mut match_arms = Vec::new();
+    let mut build_fields = Vec::new();
+
+    for field in fields {
+        let Some(field_name) = &field.ident else {
+            return syn::Error::new_spanned(field, "DeltaStruct requires named fields")
+                .to_compile_error()
+                .into();
+        };
+        let field_ty = &field.ty;
+
+        if let Some(inner_ty) = extract_vec_inner_type(field_ty) {
+            // Check if the field is a Vec<T>
+            let Some(rule_ident) = type_last_ident(inner_ty) else {
+                return syn::Error::new_spanned(
+                    inner_ty,
+                    "cannot infer Rule variant for Vec field item type",
+                )
+                .to_compile_error()
+                .into();
+            };
+
+            declarations.push(quote! {
+                let mut #field_name: #field_ty = vec![];
+            });
+            match_arms.push(quote! {
+                Rule::#rule_ident => {
+                    #field_name.push(<#inner_ty>::new(pair)?);
+                }
+            });
+            build_fields.push(quote! {
+                #field_name
+            });
+        } else if is_string_type(field_ty) {
+            // Check if the field is a String
+            declarations.push(quote! {
+                let mut #field_name: Option<#field_ty> = None;
+            });
+            match_arms.push(quote! {
+                Rule::#field_name => {
+                    #field_name = Some(pair.as_str().into());
+                }
+            });
+            build_fields.push(quote! {
+                #field_name: #field_name.ok_or_else(|| {
+                    DeltaParserError::ParseError(format!(
+                        "Missing field `{}` in {}",
+                        stringify!(#field_name),
+                        stringify!(#name)
+                    ))
+                })?
+            });
+        } else {
+            // Captures other types that implement fn new(pair: Pair<'_, Rule>)
+            declarations.push(quote! {
+                let mut #field_name: Option<#field_ty> = None;
+            });
+            match_arms.push(quote! {
+                Rule::#field_name => {
+                    #field_name = Some(<#field_ty>::new(pair)?);
+                }
+            });
+            build_fields.push(quote! {
+                #field_name: #field_name.ok_or_else(|| {
+                    DeltaParserError::ParseError(format!(
+                        "Missing field `{}` in {}",
+                        stringify!(#field_name),
+                        stringify!(#name)
+                    ))
+                })?
+            });
+        }
+    }
+
+    let generated = quote! {
+        impl DeltaFile<Self> for #name {
+            fn from_str(s: &str) -> DeltaParseResult<Self> {
+                let pairs = parse_to_pairs(s, Rule::#rule_variant)?;
+                Self::new(pairs)
+            }
+
+            fn new(pairs: Pairs<'_, Rule>) -> DeltaParseResult<Self> {
+                #(#declarations)*
+
+                for pair in pairs {
+                    match pair.as_rule() {
                         #(#match_arms)*
                         s => Err(DeltaParserError::ParseError(format!(
                             "Unexpected rule in {}: {s:?}",
